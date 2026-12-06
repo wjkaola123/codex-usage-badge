@@ -1,43 +1,78 @@
 'use strict';
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
+const FOREGROUND_GRACE_MS = 2000;
 class StartupController {
   constructor(adapter, {now=Date.now, sleep=delay, lastAttemptAt=0, cooldownMs=120000}={}) {
     Object.assign(this,{adapter,now,sleep,lastAttemptAt,cooldownMs});
-    this.baselined=false; this.seen=new Set(); this.busy=false; this.stopped=false;
+    this.watchingSince=null; this.pendingCandidate=null; this.seen=new Set(); this.busy=false; this.stopped=false;
   }
   stop() { this.stopped=true; }
+  get pendingLaunch() { return this.pendingCandidate!==null; }
+
+  async selectLaunch(snapshot) {
+    const {apps,sampledAt,inputStamp,inputIdleMs,frontmostPid}=snapshot;
+    if(this.watchingSince===null) {
+      for(const app of apps)this.seen.add(app.key);
+      this.watchingSince=sampledAt;
+      await this.adapter.record('watching',{existingApps:apps.length});
+      return null;
+    }
+
+    const app=apps.length===1 ? apps[0] : null;
+    if(this.pendingCandidate && this.pendingCandidate.key!==app?.key) {
+      this.seen.add(this.pendingCandidate.key);
+      this.pendingCandidate=null;
+    }
+    if(this.seen.size>256)this.seen=new Set(apps.map(item=>item.key).filter(key=>this.seen.has(key)));
+    if(!app) {
+      for(const item of apps)this.seen.add(item.key);
+      return null;
+    }
+    if(this.seen.has(app.key))return null;
+    if(app.launchedAt<this.watchingSince || !app.argumentsKnown || !app.plainLaunch || app.debugPort!==null) {
+      this.seen.add(app.key);
+      this.pendingCandidate=null;
+      return null;
+    }
+
+    // The native snapshot supplies the process's absolute cold-start deadline.
+    // After the first usable window, subsequent polls may only shorten the remaining time.
+    const candidate=this.pendingCandidate ?? {key:app.key,inputStamp,deadline:app.launchDeadline};
+    if(app.finishedLaunching) {
+      candidate.deadline=Math.min(candidate.deadline,Math.floor(sampledAt)+FOREGROUND_GRACE_MS);
+    }
+    const now=this.now();
+    const age=sampledAt-app.launchedAt;
+    let reason;
+    if(!Number.isFinite(age) || age<0 || !Number.isFinite(app.launchDeadline) || now>app.launchDeadline) reason='launch-age';
+    else if(!inputStamp || inputStamp==='unknown') reason='input-unavailable';
+    else if(inputStamp!==candidate.inputStamp || !(inputIdleMs>=age)) reason='user-input';
+    else if(now>candidate.deadline) reason='foreground-timeout';
+
+    if(!reason && (!app.finishedLaunching || frontmostPid!==app.pid)) {
+      this.pendingCandidate=candidate;
+      return null;
+    }
+    // A terminal decision consumes this PID + creation time, including a rejected launch.
+    this.pendingCandidate=null;
+    this.seen.add(app.key);
+    if(reason) {
+      await this.adapter.record('skipped-active-or-background',{
+        reason,ageMs:Math.round(now-app.launchedAt),inputIdleMs,frontmostPid,processKey:app.key
+      });
+      return null;
+    }
+    return {app,deadline:candidate.deadline};
+  }
+
   async tick() {
     if(this.busy||this.stopped)return;
     this.busy=true;
-    this.pendingLaunch=false;
     try {
       const snapshot=await this.adapter.snapshot();
-      if(!this.baselined) {
-        for(const app of snapshot.apps)this.seen.add(app.key);
-        this.baselined=true;
-        await this.adapter.record('watching',{existingApps:snapshot.apps.length});
-        return;
-      }
-      const fresh=snapshot.apps.filter(app=>!this.seen.has(app.key));
-      if(this.seen.size>256)this.seen=new Set(snapshot.apps.map(app=>app.key));
-      if(fresh.length!==1||snapshot.apps.length!==1) {
-        for(const app of snapshot.apps)this.seen.add(app.key);
-        return;
-      }
-      const app=fresh[0], age=this.now()-app.launchedAt;
-      if(!app.argumentsKnown||app.plainLaunch===false||app.debugPort!==null) { this.seen.add(app.key); return; }
-      // Wait for the initial launch to finish; never interrupt a partially initialized app.
-      if((!app.finishedLaunching||snapshot.frontmostPid!==app.pid) && age>=0 && age<=8000 && snapshot.inputIdleMs>=age) {
-        this.pendingLaunch=true; return;
-      }
-      // Remember even rejected candidates: do not revisit a running work window later.
-      this.seen.add(app.key);
-      if(age<0||age>8000||snapshot.inputIdleMs<age||snapshot.frontmostPid!==app.pid) {
-        await this.adapter.record('skipped-active-or-background',{
-          reason:age<0||age>8000?'launch-age':snapshot.inputIdleMs<age?'user-input':'background',
-          ageMs:Math.round(age),inputIdleMs:snapshot.inputIdleMs,frontmostPid:snapshot.frontmostPid,processKey:app.key
-        }); return;
-      }
+      const launch=await this.selectLaunch(snapshot);
+      if(!launch)return;
+      const {app,deadline:quitDeadline}=launch;
       if(this.lastAttemptAt && this.now()-this.lastAttemptAt<this.cooldownMs) {
         await this.adapter.record('skipped-cooldown'); return;
       }
@@ -47,7 +82,7 @@ class StartupController {
       this.lastAttemptAt=this.now();
       await this.adapter.record('attempt',{lastAttemptAt:this.lastAttemptAt,processKey:app.key});
       if(this.stopped)return;
-      const quit=await this.adapter.quit(app,snapshot.inputStamp);
+      const quit=await this.adapter.quit(app,snapshot.inputStamp,quitDeadline);
       if(!quit.accepted) { await this.adapter.record('quit-refused',{
         reason:quit.reason||'unknown',errorCode:quit.errorCode??null,
         processCount:quit.processCount??null,rebootReason:quit.rebootReason??null

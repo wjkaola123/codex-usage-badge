@@ -77,14 +77,17 @@ namespace CodexUsageBadge.Startup {
         }
     }
     public sealed class App {
+        const long ColdStartWaitMs = 30000;
         public int pid;
         public string key;
         public double launchedAt;
+        public long launchDeadline { get { return (long)launchedAt + ColdStartWaitMs; } }
         public bool finishedLaunching, argumentsKnown, plainLaunch;
         public string debugPort;
     }
     public sealed class Snapshot {
         public App[] apps;
+        public double sampledAt;
         public int frontmostPid;
         public string inputStamp;
         public double inputIdleMs;
@@ -200,23 +203,25 @@ namespace CodexUsageBadge.Startup {
                 catch (System.ComponentModel.Win32Exception) { throw new InvalidOperationException("Cannot inspect a matching desktop process"); }
             }
             if(arguments.Count>256) arguments.Clear();
+            double sampledAt=Now;
             string stamp;double idle;activity.Read(out stamp,out idle);
             int foreground; GetWindowThreadProcessId(GetForegroundWindow(),out foreground);
-            return new Snapshot {apps=found.ToArray(),frontmostPid=foreground,inputStamp=stamp,inputIdleMs=idle};
+            return new Snapshot {apps=found.ToArray(),sampledAt=sampledAt,frontmostPid=foreground,inputStamp=stamp,inputIdleMs=idle};
         }
-        static bool CanQuit(Snapshot s,int pid,string key,string stamp) {
+        static bool CanQuit(Snapshot s,int pid,string key,string stamp,long deadline) {
             if(Stopped()||s.apps.Length!=1||s.frontmostPid!=pid||s.inputStamp!=stamp||stamp=="unknown") return false;
-            var a=s.apps[0]; double age=Now-a.launchedAt;
-            return a.pid==pid&&a.key==key&&a.argumentsKnown&&a.plainLaunch&&a.debugPort==null&&a.finishedLaunching&&age>=0&&age<=8000&&s.inputIdleMs>=age;
+            var a=s.apps[0]; double age=s.sampledAt-a.launchedAt;
+            return a.pid==pid&&a.key==key&&a.argumentsKnown&&a.plainLaunch&&a.debugPort==null&&a.finishedLaunching
+                &&age>=0&&s.inputIdleMs>=age&&Now<=deadline&&deadline<=a.launchDeadline;
         }
-        public static object Quit(int pid,string key,string stamp) {
-            if(!CanQuit(TakeSnapshot(),pid,key,stamp)) return new {accepted=false,reason="guard"};
+        public static object Quit(int pid,string key,string stamp,long deadline) {
+            if(!CanQuit(TakeSnapshot(),pid,key,stamp,deadline)) return new {accepted=false,reason="guard"};
             using(var p=Process.GetProcessById(pid)) {
                 if(!Matches(p)||Identity(p)!=key) return new {accepted=false,reason="identity"};
                 // Capture the actual process identity before closing it; never guess a Store package/version.
                 // Failure leaves the original app running rather than attempting an unsupported relaunch.
                 applicationId=ReadApplicationId(p);
-                return ShutdownProcess(p,()=>CanQuit(TakeSnapshot(),pid,key,stamp),()=>{
+                return ShutdownProcess(p,()=>CanQuit(TakeSnapshot(),pid,key,stamp,deadline),()=>{
                     string current;double idle;activity.Read(out current,out idle);
                     return Stopped()||current!=stamp;
                 });
