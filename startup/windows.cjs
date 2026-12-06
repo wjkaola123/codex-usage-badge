@@ -67,7 +67,7 @@ async function main() {
   const bridge=new NativeBridge(config.AppExe,stopFile);
   const adapter={
     snapshot:()=>bridge.call('snapshot'),portInUse,
-    quit:(app,stamp)=>bridge.call('quit',{pid:app.pid,key:app.key,stamp}),
+    quit:(app,stamp,deadline)=>bridge.call('quit',{pid:app.pid,key:app.key,stamp,deadline}),
     launch:async(stamp,foreground)=>await portInUse()?{launched:false}:bridge.call('launch',{stamp,foreground}),
     show:(app,stamp,foreground)=>bridge.call('show',{pid:app.pid,key:app.key,stamp,foreground}),
     async record(event,details={}) {

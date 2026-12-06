@@ -11,7 +11,7 @@ while ($null -ne ($line=[Console]::ReadLine())) {
         $request=$line | ConvertFrom-Json
         $result=switch($request.action) {
             'snapshot' { [CodexUsageBadge.Startup.Native]::TakeSnapshot() }
-            'quit' { [CodexUsageBadge.Startup.Native]::Quit($request.pid,$request.key,$request.stamp) }
+            'quit' { [CodexUsageBadge.Startup.Native]::Quit($request.pid,$request.key,$request.stamp,$request.deadline) }
             'launch' { [CodexUsageBadge.Startup.Native]::Launch($request.stamp,$request.foreground) }
             'show' { [CodexUsageBadge.Startup.Native]::Show($request.pid,$request.key,$request.stamp,$request.foreground) }
             default { throw 'Unknown startup action' }

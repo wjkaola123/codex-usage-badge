@@ -60,11 +60,29 @@ public class StartupFixture : Form {
     Assert ($meaningful.Invoke($null,@([uint32]1,[uint16]0))) 'Typing must protect active work'
     Assert (!$meaningful.Invoke($null,@([uint32]1,[uint16]1))) 'Launch key release must not cancel startup'
     Assert (([CodexUsageBadge.Startup.Native]::TakeSnapshot()).inputStamp -ne 'unknown') 'Raw Input monitor must be running'
+    # Exercise the actual final quit guard without asking Windows to close a foreground app.
+    $now=[DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    $slow=[CodexUsageBadge.Startup.App]::new()
+    $slow.pid=42;$slow.key='slow';$slow.launchedAt=$now-13000
+    $slow.argumentsKnown=$true;$slow.plainLaunch=$true;$slow.finishedLaunching=$true
+    $sample=[CodexUsageBadge.Startup.Snapshot]::new()
+    $sample.apps=@($slow);$sample.frontmostPid=$slow.pid;$sample.inputStamp='unchanged'
+    $sample.sampledAt=$now;$sample.inputIdleMs=13169
+    $canQuit=[CodexUsageBadge.Startup.Native].GetMethod('CanQuit',[Reflection.BindingFlags]'NonPublic,Static')
+    function Test-Deadline([long]$deadline) {
+        $canQuit.Invoke($null,@($sample.PSObject.BaseObject,$slow.pid,$slow.key,$sample.inputStamp,$deadline))
+    }
+    Assert ($slow.launchDeadline -eq $now+17000) 'Native launch deadline must start at process creation'
+    Assert (Test-Deadline ($now+2000)) 'Native quit guard must admit a 13-second untouched foreground launch'
+    Assert (!(Test-Deadline ($now-1))) 'Native guard must recheck the controller deadline before shutdown'
+    Assert (!(Test-Deadline ($slow.launchDeadline+1))) 'Native guard must reject a deadline beyond its own launch limit'
+    $sample.inputIdleMs=4000
+    Assert (!(Test-Deadline ($now+2000))) 'Input after launch must veto even an unexpired deadline'
     Start-Fixture '--remote-debugging-port=39222'
     $snapshot=[CodexUsageBadge.Startup.Native]::TakeSnapshot()
     Assert ($snapshot.apps.Count -eq 1 -and $snapshot.apps[0].debugPort -eq '39222') 'Actual Windows argument inspection'
     Assert (!$snapshot.apps[0].plainLaunch) 'Custom arguments must not be dropped by restart'
-    $reply=[CodexUsageBadge.Startup.Native]::Quit($child.Id,'wrong-identity',$snapshot.inputStamp)
+    $reply=[CodexUsageBadge.Startup.Native]::Quit($child.Id,'wrong-identity',$snapshot.inputStamp,$snapshot.apps[0].launchDeadline)
     Assert (!$reply.accepted -and !$child.HasExited) 'Invalid identity guard'
     Stop-Fixture
     Start-Fixture
@@ -72,7 +90,7 @@ public class StartupFixture : Form {
     Assert ($snapshot.apps.Count -eq 1 -and $snapshot.apps[0].plainLaunch) 'Plain native launch detection'
     $identityMethod=[CodexUsageBadge.Startup.Native].GetMethod('ReadApplicationId',[Reflection.BindingFlags]'NonPublic,Static')
     Assert ($null -eq $identityMethod.Invoke($null,@($child))) 'Unpackaged fixture must use the desktop launch path'
-    $reply=[CodexUsageBadge.Startup.Native]::Quit($child.Id,$snapshot.apps[0].key,$snapshot.inputStamp)
+    $reply=[CodexUsageBadge.Startup.Native]::Quit($child.Id,$snapshot.apps[0].key,$snapshot.inputStamp,$snapshot.apps[0].launchDeadline)
     Assert (!$reply.accepted -and !$child.HasExited) 'Background/hidden app guard'
     $method=[CodexUsageBadge.Startup.Native].GetMethod('ShutdownProcess',[Reflection.BindingFlags]'NonPublic,Static')
     $reply=$method.Invoke($null,@($child,[Func[bool]]{ $true },[Func[bool]]{ $false }))
